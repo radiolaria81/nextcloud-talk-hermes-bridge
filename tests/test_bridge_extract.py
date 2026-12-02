@@ -44,6 +44,13 @@ class BridgeExtractTests(unittest.TestCase):
         payload = base_payload('{"message":"loop"}', actor={"id": "bots/assistant", "name": "Bot"})
         self.assertIsNone(bridge.extract(payload))
 
+    def test_extract_ignores_agent_own_account(self):
+        bridge = load_bridge()
+        payload = base_payload('{"message":"file_shared"}', actor={"id": "users/agent", "name": "Agent"})
+        with mock.patch.dict(os.environ, {"TALK_WEBDAV_USER": "agent"}):
+            self.assertIsNone(bridge.extract(payload))
+            self.assertIsNotNone(bridge.extract(base_payload('{"message":"hi"}')))
+
     def test_extract_accepts_file_shared_voice_non_note_without_actor_name_crash(self):
         bridge = load_bridge()
         payload = base_payload(

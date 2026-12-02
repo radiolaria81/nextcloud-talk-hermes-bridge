@@ -373,6 +373,10 @@ def extract(payload: dict) -> dict | None:
     actor_user_id = ""
     if actor_id.startswith("users/") and len(actor_id.split("/", 1)) == 2:
         actor_user_id = actor_id.split("/", 1)[1]
+    # The agent's own Nextcloud account posts files it sends (talk_upload): never answer itself.
+    agent_user = os.environ.get("TALK_WEBDAV_USER", "").strip()
+    if agent_user and actor_user_id == agent_user:
+        return None
     actor_identity = actor_user_id or actor_id or actor_name
     identity = dict(token=token, actor_name=actor_name, actor_id=actor_id,
                     actor_user_id=actor_user_id, actor_identity=actor_identity)
