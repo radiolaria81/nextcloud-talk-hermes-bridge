@@ -30,6 +30,7 @@ from .talk_context import append_turn, build_context_packet, reset_context, sync
 from .talk_voice_transcribe import transcribe_from_talk_params
 from .talk_media_resolve import describe_talk_image_for_vision
 from .talk_document_resolve import describe_talk_pdf_for_hermes
+from . import talk_upload
 
 APP_NAME = os.environ.get("TALK_BRIDGE_APP_NAME", "nextcloud-talk-hermes-bridge")
 APP_ID = os.environ.get("APP_ID", "hermes_talk_bridge")
@@ -1284,6 +1285,8 @@ def handle(ev: dict) -> None:
             identity_bits.append(f"raw_actor_id={ev.get('actor_id')}")
         identity_bits.append(f"display_name={ev.get('actor_name')}")
         context_packet = (context_packet + "\n\nOriginating Talk user identity: " + "; ".join(identity_bits) + ".").strip()
+    if talk_upload.enabled():
+        context_packet = (context_packet + "\n\n" + talk_upload.HINWEIS).strip()
     reply = ask(
         ev["message"],
         ev["actor_name"],
@@ -1294,9 +1297,20 @@ def handle(ev: dict) -> None:
         ev.get("actor_user_id", ""),
         ev.get("actor_id", ""),
     )
+    medien = []
+    if talk_upload.enabled():
+        reply, medien = talk_upload.extract_media(reply)
+        if medien:
+            namen = ", ".join(Path(m[0]).name for m in medien)
+            reply = (reply + f"\n\n[Datei(en) angehängt: {namen}]").strip()
     append_turn(ev["token"], "assistant", ASSISTANT_NAME, reply, 0, app_name=APP_NAME)
     sync_local_memory_message(ev["token"], "assistant", ASSISTANT_NAME, reply, namespace=namespace)
     post(ev["token"], reply, ev["message_id"])
+    for pfad, caption in medien:
+        ok, meldung = talk_upload.upload_and_share(pfad, ev["token"], caption, ev["message_id"])
+        log(f"media upload {'ok' if ok else 'FAILED'}: {Path(pfad).name}: {meldung}")
+        if not ok:
+            post(ev["token"], f"⚠️ Datei nicht gesendet: {Path(pfad).name} — {meldung}", ev["message_id"])
 
 
 class Handler(BaseHTTPRequestHandler):
