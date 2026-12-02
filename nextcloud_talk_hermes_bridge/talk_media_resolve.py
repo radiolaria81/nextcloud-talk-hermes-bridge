@@ -84,5 +84,10 @@ def describe_talk_image_for_vision(params, display_name: str = "uploaded image",
     return (
         f"Local readable Talk image file for Hermes vision: {readable}\n"
         "Instruction: before answering about this upload, call the vision_analyze tool on that local image path. "
-        "Do not ask the user to re-upload it or perform an extra picture step."
+        "Do not ask the user to re-upload it or perform an extra picture step.\n"
+        "Call vision_analyze exactly ONCE for this image and wait for its result: it runs on a slow local GPU "
+        "that handles one request at a time, so a full photo can take up to 10 minutes. Never retry it, never call "
+        "it again or in parallel while it runs, and do not analyse the image by any other route (no direct "
+        "requests to the vision server, no downscaling). A second request only queues behind the first and makes "
+        "both time out. If vision_analyze fails, tell the user the error and stop."
     )
