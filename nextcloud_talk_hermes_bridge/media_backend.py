@@ -17,7 +17,10 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
+import base64
+from xml.etree import ElementTree
+from xml.sax.saxutils import escape as xml_escape
 
 
 def env_int(name, default, maximum):
@@ -298,6 +301,86 @@ def download_media(url, directory, suffix, limit):
             sock.close()
     except Exception:
         # No URLs, signed tokens, response bodies, or credentials in errors.
+        return None
+    finally:
+        if conn:
+            with suppress(OSError):
+                conn.close()
+        _discard(dst)
+
+
+def webdav_download(params, actor_user_id, directory, suffix, limit):
+    """Fetch a Talk upload via WebDAV as a dedicated agent account (off by default).
+
+    The agent account must be a participant of the Talk room, so Nextcloud shares
+    the upload with it. The file is located by its Talk file id (DAV SEARCH on
+    oc:fileid within files/<user>), so only files visible to that account are
+    reachable. ``actor_user_id`` is kept for call compatibility and not used.
+    """
+    user = os.environ.get('TALK_WEBDAV_USER', '')
+    password = os.environ.get('TALK_WEBDAV_APP_PASSWORD', '')
+    base = os.environ.get('NEXTCLOUD_URL', '').rstrip('/')
+    if not (enabled('TALK_WEBDAV_ENABLED') and user and password and base):
+        return None
+    file_id = str(file_info(params).get('id') or '').strip()
+    if not file_id.isdigit():
+        return None
+    p = urlsplit(base)
+    if p.scheme not in ('http', 'https') or not p.hostname or p.username or p.query or p.fragment:
+        return None
+    dst = conn = None
+    try:
+        timeout = env_int('TALK_MEDIA_DOWNLOAD_TIMEOUT', 30, 120)
+        deadline = time.monotonic() + timeout
+        cls = http.client.HTTPSConnection if p.scheme == 'https' else http.client.HTTPConnection
+        conn = cls(p.hostname, p.port, timeout=timeout)
+        auth = base64.b64encode(f'{user}:{password}'.encode()).decode()
+        headers = {'Authorization': f'Basic {auth}', 'User-Agent': 'nextcloud-talk-hermes-bridge/webdav'}
+        dav_root = f"{p.path.rstrip('/')}/remote.php/dav"
+        user_root = f"{dav_root}/files/{quote(user, safe='')}/"
+        body = ('<?xml version="1.0" encoding="UTF-8"?>'
+                '<d:searchrequest xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:basicsearch>'
+                '<d:select><d:prop><d:displayname/></d:prop></d:select>'
+                f'<d:from><d:scope><d:href>/files/{xml_escape(user)}</d:href><d:depth>infinity</d:depth></d:scope></d:from>'
+                f'<d:where><d:eq><d:prop><oc:fileid/></d:prop><d:literal>{file_id}</d:literal></d:eq></d:where>'
+                '<d:orderby/></d:basicsearch></d:searchrequest>').encode()
+        conn.request('SEARCH', f'{dav_root}/', body=body,
+                     headers={**headers, 'Content-Type': 'text/xml; charset=utf-8'})
+        search = conn.getresponse()
+        raw = search.read(1024 * 1024 + 1)
+        if search.status != 207 or len(raw) > 1024 * 1024:
+            return None
+        hrefs = [(e.text or '').strip() for e in ElementTree.fromstring(raw).iter('{DAV:}href')]
+        hrefs = [h for h in hrefs if h.startswith(user_root) and not h.endswith('/')]
+        if len(hrefs) != 1 or any(c in hrefs[0] for c in '\x00\r\n'):
+            return None
+        target_path = hrefs[0]
+        conn.request('GET', target_path, headers={**headers, 'Accept-Encoding': 'identity'})
+        response = conn.getresponse()
+        if response.status != 200 or response.getheader('Content-Encoding', 'identity').lower() != 'identity':
+            return None
+        length = response.getheader('Content-Length')
+        if length is not None and not 0 < int(length) <= limit:
+            return None
+        target, dst = cache_file(directory, suffix)
+        total = 0
+        with target:
+            while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError()
+                chunk = response.read1(min(65536, limit + 1 - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise ValueError('too large')
+                target.write(chunk)
+        if not total or (length is not None and total != int(length)):
+            raise ValueError('incomplete')
+        result, dst = dst, None
+        return result
+    except Exception:
+        # No credentials, URLs or response bodies in errors.
         return None
     finally:
         if conn:

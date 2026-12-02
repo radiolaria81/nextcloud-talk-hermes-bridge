@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
-from .media_backend import copy_local, download_media, file_info
+from .media_backend import copy_local, download_media, file_info, webdav_download
 
 from .talk_voice_transcribe import (
     _extract_file_path,
@@ -60,18 +60,22 @@ def _copy_to_cache(src: Path, display_name: str = "") -> Path | None:
     return copy_local(src, MEDIA_CACHE_DIR, _safe_suffix(src, display_name), MAX_IMAGE_BYTES, privileged=True)
 
 
-def resolve_talk_media_path(params) -> Path | None:
+def resolve_talk_media_path(params, actor_user_id: str = "") -> Path | None:
     share_id = _extract_share_id(params)
     path = resolve_share_path(share_id) if share_id else None
     if not path:
         path = resolve_user_file_path(_extract_file_path(params))
     if path and _path_exists(path):
         return path
+    suffix = _safe_suffix(Path(str(file_info(params).get('name') or '')))
+    path = webdav_download(params, actor_user_id, MEDIA_CACHE_DIR, suffix, MAX_IMAGE_BYTES)
+    if path:
+        return path
     return download_media(str(file_info(params).get('link') or ''), MEDIA_CACHE_DIR, '.image', MAX_IMAGE_BYTES)
 
 
-def describe_talk_image_for_vision(params, display_name: str = "uploaded image") -> str:
-    path = resolve_talk_media_path(params)
+def describe_talk_image_for_vision(params, display_name: str = "uploaded image", actor_user_id: str = "") -> str:
+    path = resolve_talk_media_path(params, actor_user_id=actor_user_id)
     if not path:
         return ""
     readable = _copy_to_cache(path, display_name=display_name)

@@ -446,7 +446,7 @@ def extract(payload: dict) -> dict | None:
         or looks_audio_file
     )
     if is_audio_payload:
-        transcript = transcribe_from_talk_params(params)
+        transcript = transcribe_from_talk_params(params, actor_user_id=actor_user_id)
         if transcript:
             msg = f"A voice message was shared in Nextcloud Talk. Transcription: {transcript}"
         elif "until transcription is configured" in msg:
@@ -458,7 +458,8 @@ def extract(payload: dict) -> dict | None:
     looks_image_file = file_name.lower().endswith(image_exts) or file_path.lower().endswith(image_exts)
     is_image_payload = str(mime_type).lower().startswith("image/") or looks_image_file
     if is_image_payload:
-        vision_context = describe_talk_image_for_vision(params, display_name=file_name or file_path or "uploaded image")
+        vision_context = describe_talk_image_for_vision(params, display_name=file_name or file_path or "uploaded image",
+                                                        actor_user_id=actor_user_id)
         if vision_context:
             msg = (msg + "\n" + vision_context).strip()
         else:

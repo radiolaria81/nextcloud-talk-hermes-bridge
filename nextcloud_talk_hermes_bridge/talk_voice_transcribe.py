@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from .media_backend import copy_local, download_media, file_info
+from .media_backend import copy_local, download_media, file_info, webdav_download
 
 NEXTCLOUD_DATA_ROOT = Path(os.environ.get("NEXTCLOUD_DATA_ROOT", "/var/www/html/data"))
 NEXTCLOUD_CONTAINER = os.environ.get("TALK_NEXTCLOUD_CONTAINER", "nextcloud")
@@ -246,13 +246,15 @@ def _transcribe_file(path: Path) -> str:
     return " ".join(text.split())[:4000]
 
 
-def transcribe_from_talk_params(params) -> str:
+def transcribe_from_talk_params(params, actor_user_id: str = "") -> str:
     share_id = _extract_share_id(params)
     path = resolve_share_path(share_id) if share_id else None
     if not path:
         path = resolve_user_file_path(_extract_file_path(params))
+    cache = Path(os.environ.get('TALK_MEDIA_CACHE_DIR', str(Path.home() / '.cache' / 'talk-media')))
     if not path:
-        cache = Path(os.environ.get('TALK_MEDIA_CACHE_DIR', str(Path.home() / '.cache' / 'talk-media')))
+        path = webdav_download(params, actor_user_id, cache, '.audio', MAX_AUDIO_BYTES)
+    if not path:
         path = download_media(str(file_info(params).get('link') or ''), cache, '.audio', MAX_AUDIO_BYTES)
     if not path:
         return ""
