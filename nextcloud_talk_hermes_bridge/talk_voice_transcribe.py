@@ -18,12 +18,18 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+import urllib.request
+import uuid
 from .media_backend import copy_local, download_media, file_info, webdav_download
 
 NEXTCLOUD_DATA_ROOT = Path(os.environ.get("NEXTCLOUD_DATA_ROOT", "/var/www/html/data"))
 NEXTCLOUD_CONTAINER = os.environ.get("TALK_NEXTCLOUD_CONTAINER", "nextcloud")
 WHISPER_BIN = os.environ.get("TALK_WHISPER_BIN", "whisper-cli")
 WHISPER_MODEL = os.environ.get("TALK_WHISPER_MODEL", "")
+# Optional whisper.cpp server (/inference) or OpenAI-style /v1/audio/transcriptions URL.
+WHISPER_URL = os.environ.get("TALK_WHISPER_URL", "")
+WHISPER_HTTP_MODEL = os.environ.get("TALK_WHISPER_HTTP_MODEL", "")
+WHISPER_LANGUAGE = os.environ.get("TALK_WHISPER_LANGUAGE", "")
 FFMPEG_BIN = os.environ.get("TALK_FFMPEG_BIN", "ffmpeg")
 MAX_AUDIO_BYTES = int(os.environ.get("TALK_TRANSCRIBE_MAX_BYTES", str(50 * 1024 * 1024)))
 TRANSCRIBE_TIMEOUT = int(os.environ.get("TALK_TRANSCRIBE_TIMEOUT", "180"))
@@ -206,8 +212,33 @@ def resolve_user_file_path(file_path: str, user_id: str | None = None) -> Path |
     return None
 
 
+def _transcribe_http(wav: Path) -> str:
+    """POST 16 kHz WAV to a whisper.cpp server; unset fields keep server defaults (prompt, beam)."""
+    boundary = uuid.uuid4().hex
+    fields = {"response_format": "json"}
+    if WHISPER_HTTP_MODEL:
+        fields["model"] = WHISPER_HTTP_MODEL
+    if WHISPER_LANGUAGE:
+        fields["language"] = WHISPER_LANGUAGE
+    body = b"".join(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+        for k, v in fields.items()
+    )
+    body += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="audio.wav"\r\n'
+             'Content-Type: audio/wav\r\n\r\n').encode() + wav.read_bytes() + f'\r\n--{boundary}--\r\n'.encode()
+    req = urllib.request.Request(WHISPER_URL, data=body, method="POST",
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=TRANSCRIBE_TIMEOUT) as resp:
+            data = json.loads(resp.read(1024 * 1024).decode("utf-8", errors="replace"))
+    except Exception:
+        return ""
+    return str(data.get("text") or "") if isinstance(data, dict) else ""
+
+
 def _transcribe_file(path: Path) -> str:
-    if not _which_or_exists(WHISPER_BIN) or not WHISPER_MODEL or not Path(WHISPER_MODEL).exists():
+    if not WHISPER_URL and (not _which_or_exists(WHISPER_BIN) or not WHISPER_MODEL or not Path(WHISPER_MODEL).exists()):
         return ""
     if not _which_or_exists(FFMPEG_BIN):
         return ""
@@ -235,6 +266,8 @@ def _transcribe_file(path: Path) -> str:
                '-i', str(readable), '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', str(wav)], timeout=60)
     if ff.returncode != 0 or not wav.exists():
         return ""
+    if WHISPER_URL:
+        return " ".join(_transcribe_http(wav).split())[:4000]
     out_base = readable.parent / "transcript"
     wh = _run([WHISPER_BIN, "-m", WHISPER_MODEL, "-f", str(wav), "-l", "auto", "-nt", "-otxt", "-of", str(out_base), "-np"], timeout=TRANSCRIBE_TIMEOUT)
     txt_path = Path(str(out_base) + ".txt")
