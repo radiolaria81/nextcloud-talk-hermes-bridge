@@ -11,9 +11,13 @@ Hermes asks for it with a line in its reply:
 Also usable from the command line (e.g. for skills):
     python3 -m nextcloud_talk_hermes_bridge.talk_upload <room-token> <file> [caption]
 
+Files inside the agent's local Nextcloud sync folder (TALK_UPLOAD_SYNC_ROOT) are
+already on the server: they are shared directly by their Nextcloud path, no copy.
+
 Settings (bridge .env): TALK_UPLOAD_ENABLED=1, NEXTCLOUD_URL, TALK_WEBDAV_USER,
 TALK_WEBDAV_APP_PASSWORD; optional TALK_UPLOAD_DIR (default Talk-Ausgang),
-TALK_UPLOAD_MAX_BYTES (default 50 MiB).
+TALK_UPLOAD_MAX_BYTES (default 50 MiB), TALK_UPLOAD_SYNC_ROOT (local sync folder)
+and TALK_UPLOAD_SYNC_REMOTE (Nextcloud folder it mirrors, default /).
 """
 from __future__ import annotations
 
@@ -27,7 +31,7 @@ import time
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
-MEDIA_LINE = re.compile(r"^[ \t]*MEDIA:[ \t]*(\S[^\r\n]*?)[ \t]*$", re.M)
+MEDIA_LINE = re.compile(r"^[ \t]*MEDIA:[ \t]*(\S[^\r\n]*?)[ \t]*(?:\r?\n|$)", re.M)
 TIMEOUT = 120
 
 # Instruction for Hermes, added to the context of every Talk turn when uploads are enabled.
@@ -76,6 +80,19 @@ def check_file(pfad: str) -> tuple[Path | None, str]:
     return p, ""
 
 
+def sync_path(p: Path) -> str:
+    """Nextcloud path of a file inside TALK_UPLOAD_SYNC_ROOT, else ''."""
+    root = _env("TALK_UPLOAD_SYNC_ROOT").strip()
+    if not root:
+        return ""
+    try:
+        rel = p.relative_to(Path(os.path.expanduser(root)).resolve(strict=True))
+    except (OSError, RuntimeError, ValueError):
+        return ""
+    remote = _env("TALK_UPLOAD_SYNC_REMOTE", "/").strip("/")
+    return "/" + "/".join(x for x in (remote, rel.as_posix()) if x)
+
+
 def _conn():
     basis = urlsplit(_env("NEXTCLOUD_URL").rstrip("/"))
     if basis.scheme not in ("http", "https") or not basis.hostname:
@@ -101,32 +118,34 @@ def upload_and_share(pfad: str, token: str, caption: str = "", reply_to: int = 0
     p, fehler = check_file(pfad)
     if not p:
         return False, fehler
-    ordner = _env("TALK_UPLOAD_DIR", "Talk-Ausgang").strip("/") or "Talk-Ausgang"
-    ziel = f"{ordner}/{time.strftime('%Y%m%d-%H%M%S')}-{os.urandom(2).hex()}-{p.name}"
+    ziel = sync_path(p)
     conn = None
     try:
         conn, basis = _conn()
-        dav = f"{basis}/remote.php/dav/files/{quote(user, safe='')}"
-        # 1. Folder (405 = exists)
-        conn.request("MKCOL", f"{dav}/{quote(ordner)}", headers=_auth())
-        r = conn.getresponse(); r.read()
-        if r.status not in (201, 405):
-            return False, f"MKCOL HTTP {r.status}"
-        # 2. Upload
-        with open(p, "rb") as f:
-            conn.request("PUT", f"{dav}/{quote(ziel)}", body=f,
-                         headers={**_auth(), "Content-Length": str(p.stat().st_size),
-                                  "Content-Type": "application/octet-stream"})
+        if not ziel:
+            ordner = _env("TALK_UPLOAD_DIR", "Talk-Ausgang").strip("/") or "Talk-Ausgang"
+            ziel = f"/{ordner}/{time.strftime('%Y%m%d-%H%M%S')}-{os.urandom(2).hex()}-{p.name}"
+            dav = f"{basis}/remote.php/dav/files/{quote(user, safe='')}"
+            # 1. Folder (405 = exists)
+            conn.request("MKCOL", f"{dav}/{quote(ordner)}", headers=_auth())
             r = conn.getresponse(); r.read()
-        if r.status not in (201, 204):
-            return False, f"upload HTTP {r.status}"
+            if r.status not in (201, 405):
+                return False, f"MKCOL HTTP {r.status}"
+            # 2. Upload
+            with open(p, "rb") as f:
+                conn.request("PUT", f"{dav}{quote(ziel)}", body=f,
+                             headers={**_auth(), "Content-Length": str(p.stat().st_size),
+                                      "Content-Type": "application/octet-stream"})
+                r = conn.getresponse(); r.read()
+            if r.status not in (201, 204):
+                return False, f"upload HTTP {r.status}"
         # 3. Share into the room
         meta = {}
         if caption:
             meta["caption"] = caption
         if reply_to:
             meta["replyTo"] = int(reply_to)
-        felder = {"shareType": "10", "shareWith": token, "path": "/" + ziel}
+        felder = {"shareType": "10", "shareWith": token, "path": ziel}
         if meta:
             felder["talkMetaData"] = json.dumps(meta, ensure_ascii=False)
         conn.request("POST", f"{basis}/ocs/v2.php/apps/files_sharing/api/v1/shares",
