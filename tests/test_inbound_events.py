@@ -184,7 +184,28 @@ class InboundEventsTests(unittest.TestCase):
             if command in ('approve', 'deny'):
                 self.assertIn('No pending', reply)
             if command == 'stop':
-                self.assertIn('does not cancel', reply)
+                self.assertIn('No running Hermes run', reply)
+        self.ask.assert_not_called()
+
+    def test_stop_ends_running_runs_in_room_or_all_rooms(self):
+        import subprocess, sys
+        def start():
+            # ignores SIGINT on purpose, so the SIGTERM fallback is exercised too
+            code = "import signal,time; signal.signal(signal.SIGINT, signal.SIG_IGN); time.sleep(60)"
+            return subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+        here, other = start(), start()
+        self.addCleanup(lambda: [p.kill() for p in (here, other) if p.poll() is None])
+        with self.b._ACTIVE_RUNS_LOCK:
+            self.b._ACTIVE_RUNS.clear()
+        self.b._register_run('room-token', here)
+        self.b._register_run('other-room', other)
+        self.b.handle(self.b.extract(base_payload('/stop')))
+        self.assertIn('Stopped 1', self.post.call_args.args[1])
+        self.assertIsNotNone(here.wait(timeout=10))
+        self.assertIsNone(other.poll())
+        self.b.handle(self.b.extract(base_payload('/stop all')))
+        self.assertIn('in all rooms', self.post.call_args.args[1])
+        self.assertIsNotNone(other.wait(timeout=10))
         self.ask.assert_not_called()
 
     def test_pending_request_captures_only_own_post_result(self):

@@ -90,6 +90,10 @@ RESUME_SESSION = (
 ).strip()
 _PENDING_APPROVALS: dict[str, dict] = {}
 _PENDING_APPROVALS_LOCK = threading.Lock()
+# Running `hermes chat -q` processes per room token, so /stop can end them.
+_ACTIVE_RUNS: dict[str, list] = {}
+_STOPPED_PIDS: set[int] = set()
+_ACTIVE_RUNS_LOCK = threading.Lock()
 TALK_BOT_ROUTE = os.environ.get("TALK_BOT_ROUTE", "/hook")
 TALK_BOT_NAME = os.environ.get("TALK_BOT_NAME", ASSISTANT_NAME)
 TALK_BOT_DESCRIPTION = os.environ.get(
@@ -641,6 +645,46 @@ def _request_talk_approval(token: str, reply_to: int, prompt_text: str, stdin_pi
     threading.Thread(target=waiter, daemon=True).start()
 
 
+def _register_run(token: str, proc) -> None:
+    """Remember a running Hermes process for its room (finished ones are pruned)."""
+    with _ACTIVE_RUNS_LOCK:
+        for key in list(_ACTIVE_RUNS):
+            _ACTIVE_RUNS[key] = [p for p in _ACTIVE_RUNS[key] if p.poll() is None]
+            if not _ACTIVE_RUNS[key]:
+                del _ACTIVE_RUNS[key]
+        _ACTIVE_RUNS.setdefault(token, []).append(proc)
+
+
+def _stop_runs(token: str | None) -> int:
+    """Stop the running Hermes processes of one room (token) or of all rooms (None).
+
+    SIGINT first, the same as Ctrl+C, so Hermes can interrupt the turn itself;
+    then SIGTERM and SIGKILL for whatever is still alive. Returns how many runs
+    were stopped.
+    """
+    with _ACTIVE_RUNS_LOCK:
+        keys = list(_ACTIVE_RUNS) if token is None else [token]
+        procs = [p for key in keys for p in _ACTIVE_RUNS.get(key, []) if p.poll() is None]
+        _STOPPED_PIDS.update(p.pid for p in procs)
+    for sig, wait in ((signal.SIGINT, 5.0), (signal.SIGTERM, 2.0), (signal.SIGKILL, 0.0)):
+        alive = [p for p in procs if p.poll() is None]
+        if not alive:
+            break
+        for p in alive:
+            try:
+                os.killpg(p.pid, sig)
+            except ProcessLookupError:
+                pass
+            except Exception as e:
+                log(f"/stop {sig.name} failed pid={p.pid}: {e!r}")
+        end = time.time() + wait
+        while wait and time.time() < end and any(p.poll() is None for p in alive):
+            time.sleep(0.2)
+    if procs:
+        log(f"/stop ended {len(procs)} run(s) token={token or 'ALL'}")
+    return len(procs)
+
+
 def _collect_process_with_talk_approvals(proc, token: str, reply_to: int, start: float, *, actor_id: str = "") -> tuple[str, str, bool, bool]:
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
@@ -768,7 +812,8 @@ def handle_slash_command(ev: dict, namespace: str) -> str | None:
             "• /send — explain authenticated proactive delivery\n"
             "• /report — status plus feature summary\n"
             "• /approve [once|session|always] or /deny — answer a pending approval\n"
-            "• /stop — deny a pending approval only; does not cancel running processes"
+            "• /stop — stop the running Hermes run in this room (and deny a pending approval)\n"
+            "• /stop all — stop the running Hermes runs in all rooms"
         )
     if command in {"approve", "deny", "stop"}:
         text = ("/approve " + args).strip() if command == "approve" else "/deny"
@@ -781,7 +826,13 @@ def handle_slash_command(ev: dict, namespace: str) -> str | None:
             reply = ("Use /approve once, /approve session, or /deny; permanent approval must be offered by the prompt."
                      if waiting else "No pending protected-action approval is waiting in this room.")
         if command == "stop":
-            reply += " /stop does not cancel running processes; it only denies a pending approval."
+            alle = args.lower() in {"all", "alle"}
+            count = _stop_runs(None if alle else ev.get("token", ""))
+            where = "in all rooms" if alle else "in this room"
+            reply = (f"Stopped {count} running Hermes run(s) {where}."
+                     if count else f"No running Hermes run {where}.")
+            if decision is not None:
+                reply += f" Approval decision: {decision}."
         return reply
     if command == "features":
         return (
@@ -793,7 +844,7 @@ def handle_slash_command(ev: dict, namespace: str) -> str | None:
             "Only 👍/✅ (once), 🔁 (session), and 👎/❌/🛑 (deny) additions are recognized. "
             "Missing prompt IDs disable reaction approval, not text approval. "
             f"Protocol event notifications configured: {_bool_env('TALK_EVENT_NOTIFICATIONS')} (default off). "
-            "Protocol events never invoke Hermes. No native inline keyboards or process-cancellation command."
+            "Protocol events never invoke Hermes. No native inline keyboards; /stop ends running Hermes runs."
         )
     if command == "voice":
         return ("Voice handling: the bridge tries to transcribe uploaded audio only when it can resolve a readable copy "
@@ -1050,6 +1101,7 @@ def ask(
             bufsize=0 if APPROVAL_PROMPTS else -1,
             start_new_session=True,
         )
+        _register_run(token, proc)
         if APPROVAL_PROMPTS:
             out, err, background_notice_sent, hard_timeout = _collect_process_with_talk_approvals(proc, token, reply_to, start, actor_id=actor_id)
             if hard_timeout:
@@ -1087,6 +1139,12 @@ def ask(
                 out, err = proc.communicate(timeout=10)
         elapsed = time.time() - start
         log(f"hermes completed rc={proc.returncode} elapsed={elapsed:.1f}s background={background_notice_sent}")
+        with _ACTIVE_RUNS_LOCK:
+            stopped = proc.pid in _STOPPED_PIDS
+            _STOPPED_PIDS.discard(proc.pid)
+        if stopped:
+            log(f"hermes run stopped by /stop rc={proc.returncode}")
+            return "Run stopped (/stop)."
         if proc.returncode != 0:
             log(f"hermes failed rc={proc.returncode} stdout={(out or '')[-1000:]} stderr={(err or '')[-2000:]}")
             return "I hit an internal Hermes bridge error while answering. Please check the bridge logs."
