@@ -135,6 +135,7 @@ The bridge handles:
 ## Important configuration
 
 - `HERMES_PROFILE`: Hermes profile to run, such as `default` or a dedicated assistant profile.
+- `TALK_PROFILE_USERS`: optional `talk-user:profile` list, comma separated. These people run in their own Hermes profile and memory namespace; everybody else uses `HERMES_PROFILE`. Profiles separate data, they are not a sandbox.
 - `TALK_BOT_ROUTE`: ExApp Talk bot route registered through AppAPI. Defaults to `/hook`.
 - `TALK_BOT_NAME`: display name used when auto-registering the Talk bot through AppAPI. Defaults to `ASSISTANT_NAME`.
 - `TALK_BOT_DESCRIPTION`: description used when auto-registering the Talk bot through AppAPI.

@@ -41,6 +41,23 @@ NEXTCLOUD_URL = os.environ.get("NEXTCLOUD_URL", "http://nextcloud.local").rstrip
 HERMES = os.environ.get("HERMES_BIN", "hermes")
 HERMES_PROFILE = os.environ.get("HERMES_PROFILE", "default")
 HERMES_HOME_DIR = os.environ.get("HERMES_HOME_DIR", str(Path.home()))
+
+
+def _parse_profile_users(raw: str) -> dict[str, str]:
+    """Parse 'talk-user:profile,talk-user:profile'. A malformed entry stops the bridge:
+    silently falling back would run a person in somebody else's profile."""
+    mapping: dict[str, str] = {}
+    for entry in filter(None, (part.strip() for part in raw.split(","))):
+        user, sep, profile = (x.strip() for x in entry.rpartition(":"))
+        if not sep or not user or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", profile):
+            raise ValueError(f"TALK_PROFILE_USERS: invalid entry {entry!r}, expected talk-user:profile")
+        if mapping.setdefault(user, profile) != profile:
+            raise ValueError(f"TALK_PROFILE_USERS: two profiles for {user!r}")
+    return mapping
+
+
+# Nextcloud user id (from the signed webhook) -> Hermes profile. Others use HERMES_PROFILE.
+PROFILE_USERS = _parse_profile_users(os.environ.get("TALK_PROFILE_USERS", ""))
 SOURCE_NAME = os.environ.get("HERMES_SOURCE", "nextcloud-talk-hermes-bridge")
 LOG = Path(os.environ.get("TALK_BRIDGE_LOG", str(Path.home() / ".local/state/nextcloud-talk-hermes-bridge/bridge.log")))
 PORT = int(os.environ.get("TALK_BRIDGE_PORT") or os.environ.get("APP_PORT", "8788"))
@@ -716,6 +733,18 @@ def _extract_slash_command(message: str) -> tuple[str, str] | None:
     return m.group(1).lower(), (m.group(2) or "").strip()
 
 
+def _profile_for(ev: dict) -> str:
+    """Return the Hermes profile of the person who wrote the message."""
+    return PROFILE_USERS.get(ev.get("actor_user_id") or "", HERMES_PROFILE)
+
+
+def _namespace_for(profile: str) -> str:
+    """Keep the bridge memory of separately mapped profiles apart."""
+    if profile != HERMES_PROFILE:
+        return profile
+    return os.environ.get("TALK_MEMORY_NAMESPACE", HERMES_PROFILE or "default")
+
+
 def handle_slash_command(ev: dict, namespace: str) -> str | None:
     if ev.get("event_kind", "message") != "message":
         return None
@@ -791,7 +820,8 @@ def handle_slash_command(ev: dict, namespace: str) -> str | None:
             f"{ASSISTANT_NAME} status:\n"
             f"• Bridge: online\n"
             f"• App/version: {APP_ID} {APP_VERSION}\n"
-            f"• Hermes profile: {HERMES_PROFILE}\n"
+            f"• Talk user: {ev.get('actor_user_id') or 'unknown'}\n"
+            f"• Hermes profile: {_profile_for(ev)}\n"
             f"• Memory namespace: {namespace}\n"
             f"• Local memory DB: {db_status}\n"
             f"• Toolsets: {TOOLSETS}"
@@ -906,7 +936,7 @@ Skill-management visibility rule:
 """.strip()
 
 
-def build_persona_system_prompt() -> str:
+def build_persona_system_prompt(profile: str = "") -> str:
     """Build stable bridge persona/rules for Hermes ephemeral system prompt."""
     skill_status_rule = _skill_status_rule()
     return f"""You are {ASSISTANT_NAME}, running inside a Nextcloud Talk bridge.
@@ -915,7 +945,7 @@ Role/persona:
 {ASSISTANT_ROLE}
 
 Bridge operating rules:
-- Use the configured Hermes profile: {HERMES_PROFILE}.
+- Use the configured Hermes profile: {profile or HERMES_PROFILE}.
 - Use Hermes tools to perform safe requested work when possible, then verify and report the result.
 - Do not claim to access a file, email, system, or account unless tool output or provided context gives you that access/content.
 - If a request is high-risk or destructive, ask for confirmation before doing it.
@@ -934,6 +964,7 @@ def build_prompt(
     actor_identity: str = "",
     actor_user_id: str = "",
     actor_id: str = "",
+    profile: str = "",
 ) -> str:
     """Build the per-turn user payload passed to `hermes chat -q`.
 
@@ -956,7 +987,7 @@ def build_prompt(
 """.strip()
     if _persona_system_prompt_enabled():
         return per_turn
-    return (build_persona_system_prompt() + "\n\n" + per_turn).strip() + "\n"
+    return (build_persona_system_prompt(profile) + "\n\n" + per_turn).strip() + "\n"
 
 
 def ask(
@@ -968,15 +999,17 @@ def ask(
     actor_identity: str = "",
     actor_user_id: str = "",
     actor_id: str = "",
+    profile: str = "",
 ) -> str:
+    profile = profile or HERMES_PROFILE
     extra_context = build_nextcloud_ai_context(message, token=token, actor=actor)
     if extra_context:
         context_packet = (context_packet + "\n\n" + extra_context).strip()
-    prompt = build_prompt(message, actor, context_packet, actor_identity, actor_user_id, actor_id)
+    prompt = build_prompt(message, actor, context_packet, actor_identity, actor_user_id, actor_id, profile)
     cmd = [
         HERMES,
         "--profile",
-        HERMES_PROFILE,
+        profile,
         "chat",
         "-q",
         prompt,
@@ -988,7 +1021,7 @@ def ask(
         "--max-turns",
         MAX_TURNS,
     ]
-    if RESUME_SESSION:
+    if RESUME_SESSION and profile == HERMES_PROFILE:  # the session belongs to that profile
         cmd.extend(["--resume", RESUME_SESSION])
     if SKILLS:
         cmd.extend(["--skills", SKILLS])
@@ -999,7 +1032,7 @@ def ask(
 
     env = {**os.environ, "HOME": HERMES_HOME_DIR, "TERM": "dumb", "NO_COLOR": "1", "PYTHONUNBUFFERED": "1"}
     if _persona_system_prompt_enabled():
-        persona_prompt = build_persona_system_prompt()
+        persona_prompt = build_persona_system_prompt(profile)
         existing_ephemeral = env.get("HERMES_EPHEMERAL_SYSTEM_PROMPT", "").strip()
         env["HERMES_EPHEMERAL_SYSTEM_PROMPT"] = (
             (existing_ephemeral + "\n\n" + persona_prompt).strip() if existing_ephemeral else persona_prompt
@@ -1244,7 +1277,7 @@ def handle(ev: dict) -> None:
             # Fixed text only: protocol data never becomes an instruction or LLM turn.
             post(ev["token"], f"Talk event received: {kind}.")
         return
-    log(f"message from {ev['actor_name']} token={ev['token']} id={ev['message_id']}: {ev['message'][:250]!r}")
+    log(f"message from {ev['actor_name']} profile={_profile_for(ev)} token={ev['token']} id={ev['message_id']}: {ev['message'][:250]!r}")
     approval_decision = resolve_pending_approval(ev["token"], ev["message"])
     if approval_decision is not None:
         label = "approved" if approval_decision != "deny" else "denied"
@@ -1254,7 +1287,8 @@ def handle(ev: dict) -> None:
         acknowledge_received(ev["token"], ev["message_id"])
     except Exception as e:
         log(f"received acknowledgement reaction failed: {e!r}")
-    namespace = os.environ.get("TALK_MEMORY_NAMESPACE", HERMES_PROFILE or "default")
+    profile = _profile_for(ev)
+    namespace = _namespace_for(profile)
     command_reply = handle_slash_command(ev, namespace)
     if command_reply is not None:
         append_turn(ev["token"], "user", ev["actor_name"], ev["message"], ev["message_id"], app_name=APP_NAME)
@@ -1276,7 +1310,7 @@ def handle(ev: dict) -> None:
         ASSISTANT_NAME,
         current_message=ev["message"],
         namespace=namespace,
-        include_history=_include_talk_history_in_context(),
+        include_history=_include_talk_history_in_context() or profile != HERMES_PROFILE,
     )
     reply_context = _reply_context_packet(ev)
     if reply_context:
@@ -1300,6 +1334,7 @@ def handle(ev: dict) -> None:
         ev.get("actor_identity", ""),
         ev.get("actor_user_id", ""),
         ev.get("actor_id", ""),
+        profile,
     )
     medien = []
     if talk_upload.enabled():
