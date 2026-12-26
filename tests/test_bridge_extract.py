@@ -102,6 +102,27 @@ class BridgeExtractTests(unittest.TestCase):
         with mock.patch.object(bridge, "transcribe_from_talk_params", return_value="hello from the voice note"):
             ev = bridge.extract(payload)
         self.assertIn("Transcription: hello from the voice note", ev["message"])
+        self.assertEqual(ev["transcript"], "hello from the voice note")
+
+    def test_handle_posts_transcript_before_reply(self):
+        bridge = load_bridge()
+        ev = {"token": "room-token", "message": "A voice message ... Transcription: drei Würfel",
+              "message_id": 11, "actor_name": "Alex", "transcript": "drei Würfel"}
+        patches = [mock.patch.object(bridge, name) for name in
+                   ("append_turn", "sync_local_memory_message", "acknowledge_received")]
+        for p in patches:
+            p.start()
+        self.addCleanup(mock.patch.stopall)
+        with mock.patch.object(bridge, "ask", return_value="Antwort") as ask, \
+                mock.patch.object(bridge, "post", return_value=201) as post:
+            bridge.handle(ev)
+            self.assertEqual(post.call_args_list[0].args, ("room-token", "🎤 drei Würfel", 11))
+            self.assertEqual(post.call_args_list[-1].args[1], "Antwort")
+            ask.assert_called_once()
+            post.reset_mock()
+            with mock.patch.dict(os.environ, {"TALK_POST_TRANSCRIPT": "0"}):
+                bridge.handle(ev)
+            self.assertNotIn("🎤 drei Würfel", [c.args[1] for c in post.call_args_list])
 
     def test_extract_adds_vision_context_for_image_payload(self):
         bridge = load_bridge()

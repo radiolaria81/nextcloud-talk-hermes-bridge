@@ -471,6 +471,7 @@ def extract(payload: dict) -> dict | None:
         or str(mime_type).lower().startswith("audio/")
         or looks_audio_file
     )
+    transcript = ""
     if is_audio_payload:
         transcript = transcribe_from_talk_params(params, actor_user_id=actor_user_id)
         if transcript:
@@ -502,7 +503,10 @@ def extract(payload: dict) -> dict | None:
     msg = strip_msg(msg)
     if not msg:
         return None
-    return dict(identity, message=msg, message_id=message_id, **_reply_metadata(obj))
+    ev = dict(identity, message=msg, message_id=message_id, **_reply_metadata(obj))
+    if transcript:
+        ev["transcript"] = transcript
+    return ev
 
 
 
@@ -1345,6 +1349,9 @@ def handle(ev: dict) -> None:
         acknowledge_received(ev["token"], ev["message_id"])
     except Exception as e:
         log(f"received acknowledgement reaction failed: {e!r}")
+    if ev.get("transcript") and _bool_env("TALK_POST_TRANSCRIPT", "1"):
+        # Show the user what was understood, as a reply to the voice message.
+        post(ev["token"], f"🎤 {ev['transcript']}", ev["message_id"])
     profile = _profile_for(ev)
     namespace = _namespace_for(profile)
     command_reply = handle_slash_command(ev, namespace)
